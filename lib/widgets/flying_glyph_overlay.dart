@@ -24,7 +24,7 @@ class FlyingGlyphSpec {
 }
 
 /// Overlay widget that flies a handwritten character from the lower pad
-/// directly into its aligned slot on the upper lined paper.
+/// directly into its aligned slot on the upper paper.
 class FlyingGlyphOverlay extends StatefulWidget {
   const FlyingGlyphOverlay({
     super.key,
@@ -74,7 +74,6 @@ class _FlyingGlyphOverlayState extends State<FlyingGlyphOverlay>
           final double t = _curved.value;
           final Rect lerped =
               Rect.lerp(widget.spec.sourceRect, widget.spec.targetRect, t)!;
-          // Gentle arc lift so the flying glyph feels light and physical.
           final double arcDy = -math.sin(t * math.pi) * 18.0;
           final Rect currentRect = lerped.shift(Offset(0, arcDy));
           final double strokeWidth =
@@ -111,16 +110,14 @@ class _FlyingGlyphPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final Paint paint = Paint()
-      ..color = inkColor
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..style = PaintingStyle.stroke
-      ..isAntiAlias = true;
-
     for (final GlyphStroke stroke in strokes) {
-      LinedPaperPainter.drawNormalizedStroke(canvas, stroke.points, rect, paint);
+      LinedPaperPainter.drawCalligraphicNormalizedStroke(
+        canvas,
+        stroke.points,
+        rect,
+        inkColor,
+        strokeWidth,
+      );
     }
   }
 

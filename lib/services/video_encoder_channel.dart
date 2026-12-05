@@ -1,10 +1,11 @@
 import 'package:flutter/services.dart';
 
-/// Platform channel contract for native H.264 MP4 encoding on iOS & Android.
+/// Platform channel contract for native H.264 MP4 encoding (+ optional WAV audio muxing)
+/// on iOS & Android.
 ///
 /// Channel name: `com.handwrittenletter/video_encoder`
 /// Methods:
-/// - `start({width, height, fps, outputPath})` -> void
+/// - `start({width, height, fps, outputPath, audioPath?})` -> void
 /// - `appendFrame({rgba: Uint8List, frameIndex: int})` -> void
 /// - `finish()` -> String (outputPath)
 /// - `cancel()` -> void
@@ -14,6 +15,7 @@ abstract interface class VideoFrameEncoder {
     required int height,
     required int fps,
     required String outputPath,
+    String? audioPath,
   });
 
   Future<void> appendFrame({
@@ -38,12 +40,14 @@ class NativeVideoEncoderChannel implements VideoFrameEncoder {
     required int height,
     required int fps,
     required String outputPath,
+    String? audioPath,
   }) async {
     await _channel.invokeMethod<void>('start', <String, dynamic>{
       'width': width,
       'height': height,
       'fps': fps,
       'outputPath': outputPath,
+      if (audioPath != null && audioPath.isNotEmpty) 'audioPath': audioPath,
     });
   }
 

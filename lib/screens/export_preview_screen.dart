@@ -5,11 +5,12 @@ import 'package:handwritten_letter/core/keys.dart';
 import 'package:handwritten_letter/core/theme/app_palette.dart';
 import 'package:handwritten_letter/engine/paper_layout_engine.dart';
 import 'package:handwritten_letter/models/letter_project.dart';
+import 'package:handwritten_letter/services/letter_image_exporter.dart';
 import 'package:handwritten_letter/services/letter_video_exporter.dart';
 import 'package:handwritten_letter/widgets/lined_paper_painter.dart';
 import 'package:share_plus/share_plus.dart';
 
-/// Pure lined-paper playback preview & MP4 export screen.
+/// Pure stationery-paper playback preview, HD PNG export, and MP4 export screen.
 /// Zero gradients, zero taglines, zero hint texts.
 class ExportPreviewScreen extends StatefulWidget {
   const ExportPreviewScreen({
@@ -31,9 +32,13 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
 
   late final AnimationController _playController;
   late final LetterVideoExporter _exporter;
-  late final int _totalUnits;
+  late PlaybackTimeline _timeline;
 
   int _speedIndex = 0;
+  int _aspectIndex = 0;
+  bool _realRhythm = true;
+  bool _includeAudio = true;
+
   double _cameraScrollY = 0.0;
   bool _isExporting = false;
   bool _cancelled = false;
@@ -41,22 +46,42 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
   String? _exportedPath;
 
   double get _speed => _speeds[_speedIndex];
+  ExportAspectRatio get _aspect => ExportAspectRatio.values[_aspectIndex];
 
   @override
   void initState() {
     super.initState();
     _exporter = widget.exporter ?? LetterVideoExporter();
-    _totalUnits = PaperLayoutEngine.totalDrawableUnits(widget.project.entries);
+    _timeline = _buildTimeline();
     _playController = AnimationController(
       vsync: this,
       duration: _playbackDuration(),
     )..forward();
   }
 
+  PlaybackTimeline _buildTimeline() {
+    return PaperLayoutEngine.buildTimeline(
+      entries: widget.project.entries,
+      realRhythm: _realRhythm,
+      speed: _speed,
+      hasSeal: widget.project.seal.enabled,
+    );
+  }
+
   Duration _playbackDuration() {
-    final double seconds =
-        LetterVideoExporter.computeDurationSeconds(_totalUnits, speed: _speed);
-    return Duration(milliseconds: (seconds * 1000).round());
+    return Duration(
+      milliseconds: math.max(500, (_timeline.totalDurationSec * 1000).round()),
+    );
+  }
+
+  void _rebuildTimelineAndRestart() {
+    final bool wasPlaying = _playController.isAnimating;
+    final double val = _playController.value;
+    _timeline = _buildTimeline();
+    _playController.duration = _playbackDuration();
+    if (wasPlaying) {
+      _playController.forward(from: val >= 0.999 ? 0.0 : val);
+    }
   }
 
   @override
@@ -81,18 +106,49 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
   }
 
   void _cycleSpeed() {
-    final bool wasPlaying = _playController.isAnimating;
-    final double currentVal = _playController.value;
+    setState(() => _speedIndex = (_speedIndex + 1) % _speeds.length);
+    _rebuildTimelineAndRestart();
+  }
+
+  void _cycleAspect() {
     setState(() {
-      _speedIndex = (_speedIndex + 1) % _speeds.length;
+      _aspectIndex = (_aspectIndex + 1) % ExportAspectRatio.values.length;
+      _cameraScrollY = 0.0;
     });
-    _playController.duration = _playbackDuration();
-    if (wasPlaying) {
-      _playController.forward(from: currentVal);
+  }
+
+  void _toggleRhythm() {
+    setState(() => _realRhythm = !_realRhythm);
+    _rebuildTimelineAndRestart();
+  }
+
+  void _toggleSound() {
+    setState(() => _includeAudio = !_includeAudio);
+  }
+
+  Future<void> _exportPng() async {
+    if (_isExporting) return;
+    setState(() {
+      _isExporting = true;
+      _exportProgress = 0.5;
+    });
+    try {
+      final String path =
+          await LetterImageExporter.exportToFile(project: widget.project);
+      if (!mounted) return;
+      setState(() => _isExporting = false);
+      await SharePlus.instance.share(
+        ShareParams(
+          files: <XFile>[XFile(path, mimeType: 'image/png')],
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isExporting = false);
     }
   }
 
-  Future<void> _startExport() async {
+  Future<void> _startVideoExport() async {
     if (_isExporting) return;
     _playController.stop();
     setState(() {
@@ -104,7 +160,10 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
     try {
       final String path = await _exporter.export(
         project: widget.project,
+        aspectRatio: _aspect,
         speed: _speed,
+        realRhythm: _realRhythm,
+        includeAudio: _includeAudio,
         onProgress: (double p) {
           if (!mounted) return;
           setState(() => _exportProgress = p);
@@ -119,9 +178,7 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
       await _shareVideo(path);
     } catch (_) {
       if (!mounted) return;
-      setState(() {
-        _isExporting = false;
-      });
+      setState(() => _isExporting = false);
     }
   }
 
@@ -147,6 +204,45 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
           onPressed: () => Navigator.of(context).pop(),
         ),
         actions: <Widget>[
+          // Aspect ratio toggle (9:16 / 3:4 / 1:1).
+          TextButton(
+            key: AppKeys.exportAspectToggle,
+            onPressed: _isExporting ? null : _cycleAspect,
+            child: Text(
+              _aspect.label,
+              style: const TextStyle(
+                color: AppPalette.iconPrimary,
+                fontWeight: FontWeight.w600,
+                fontSize: 14,
+              ),
+            ),
+          ),
+
+          // Real pen rhythm vs uniform playback toggle.
+          IconButton(
+            key: AppKeys.exportRhythmToggle,
+            onPressed: _isExporting ? null : _toggleRhythm,
+            icon: Icon(
+              _realRhythm ? Icons.waves : Icons.linear_scale,
+              size: 20,
+              color: _realRhythm ? AppPalette.iconPrimary : AppPalette.iconMuted,
+            ),
+            tooltip: _realRhythm ? '真实节奏' : '匀速回放',
+          ),
+
+          // Pen scratch audio toggle.
+          IconButton(
+            key: AppKeys.exportSoundToggle,
+            onPressed: _isExporting ? null : _toggleSound,
+            icon: Icon(
+              _includeAudio ? Icons.volume_up_outlined : Icons.volume_off_outlined,
+              size: 20,
+              color: _includeAudio ? AppPalette.iconPrimary : AppPalette.iconMuted,
+            ),
+            tooltip: _includeAudio ? '纸笔音效开' : '静音',
+          ),
+
+          // Playback speed toggle (1x / 2x / 3x).
           TextButton(
             key: AppKeys.exportSpeedToggle,
             onPressed: _isExporting ? null : _cycleSpeed,
@@ -155,11 +251,11 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
               style: const TextStyle(
                 color: AppPalette.iconPrimary,
                 fontWeight: FontWeight.w600,
-                fontSize: 15,
+                fontSize: 14,
               ),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 4),
         ],
       ),
       body: SafeArea(
@@ -170,11 +266,11 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
               child: Center(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
+                    horizontal: 20,
                     vertical: 8,
                   ),
                   child: AspectRatio(
-                    aspectRatio: 9 / 16,
+                    aspectRatio: _aspect.ratio,
                     child: GestureDetector(
                       onTap: _isExporting ? null : _togglePlay,
                       child: Container(
@@ -190,6 +286,8 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
                           builder: (BuildContext context, BoxConstraints box) {
                             final PaperMetrics metrics = PaperMetrics.forWidth(
                               box.maxWidth,
+                              style: widget.project.paperStyle,
+                              lineSpacingScale: widget.project.lineSpacingScale,
                               minLines: (box.maxHeight / 34.0).ceil() + 1,
                             );
                             final PaperLayoutResult layout =
@@ -205,8 +303,14 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
                             return AnimatedBuilder(
                               animation: _playController,
                               builder: (BuildContext context, Widget? _) {
+                                final double timeSec =
+                                    _timeline.totalDurationSec *
+                                    _playController.value;
                                 final double unitLimit =
-                                    _totalUnits * _playController.value;
+                                    _timeline.unitLimitAt(timeSec);
+                                final double sealProgress =
+                                    _timeline.sealProgressAt(timeSec);
+
                                 if (_playController.value < 0.01) {
                                   _cameraScrollY = 0.0;
                                 }
@@ -230,6 +334,8 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
                                     inkColor: inkColor,
                                     strokeWidth: widget.project.strokeWidth *
                                         (box.maxWidth / 360.0),
+                                    seal: widget.project.seal,
+                                    sealProgress: sealProgress,
                                     playbackUnitLimit: unitLimit,
                                     showCursor: false,
                                     scrollOffsetY: _cameraScrollY,
@@ -246,7 +352,6 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
               ),
             ),
 
-            // Flat linear progress bar while encoding MP4.
             SizedBox(
               height: 3,
               child: _isExporting
@@ -258,10 +363,10 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
                   : const SizedBox.shrink(),
             ),
 
-            // Compact bottom controls: Play/Pause + Export MP4 (+ Share if ready).
+            // Bottom flat bar: Play/Pause + PNG + MP4 (+ Share).
             Container(
               height: 68,
-              padding: const EdgeInsets.symmetric(horizontal: 24),
+              padding: const EdgeInsets.symmetric(horizontal: 18),
               decoration: const BoxDecoration(
                 color: AppPalette.surface,
                 border: Border(top: BorderSide(color: AppPalette.border)),
@@ -288,7 +393,7 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
                   const Spacer(),
                   if (_exportedPath != null && !_isExporting)
                     Padding(
-                      padding: const EdgeInsets.only(right: 10),
+                      padding: const EdgeInsets.only(right: 8),
                       child: IconButton(
                         key: AppKeys.exportShareButton,
                         onPressed: () => _shareVideo(_exportedPath!),
@@ -301,9 +406,29 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
                     ),
                   SizedBox(
                     height: 42,
+                    child: OutlinedButton.icon(
+                      key: AppKeys.exportPngButton,
+                      onPressed: _isExporting ? null : _exportPng,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppPalette.iconPrimary,
+                        side: const BorderSide(color: AppPalette.border),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      icon: const Icon(Icons.image_outlined, size: 18),
+                      label: const Text(
+                        'PNG',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    height: 42,
                     child: FilledButton.icon(
                       key: AppKeys.exportRenderButton,
-                      onPressed: _isExporting ? null : _startExport,
+                      onPressed: _isExporting ? null : _startVideoExport,
                       style: FilledButton.styleFrom(
                         backgroundColor: AppPalette.accent,
                         foregroundColor: AppPalette.surface,
@@ -325,7 +450,7 @@ class _ExportPreviewScreenState extends State<ExportPreviewScreen>
                       label: Text(
                         _isExporting
                             ? '${(_exportProgress * 100).round()}%'
-                            : '导出 MP4',
+                            : 'MP4',
                         style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
                     ),

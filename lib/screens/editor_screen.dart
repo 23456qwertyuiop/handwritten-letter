@@ -1,5 +1,8 @@
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:handwritten_letter/core/keys.dart';
 import 'package:handwritten_letter/core/theme/app_palette.dart';
@@ -11,10 +14,13 @@ import 'package:handwritten_letter/widgets/color_swatch_sheet.dart';
 import 'package:handwritten_letter/widgets/flying_glyph_overlay.dart';
 import 'package:handwritten_letter/widgets/handwriting_pad.dart';
 import 'package:handwritten_letter/widgets/lined_paper_painter.dart';
+import 'package:handwritten_letter/widgets/seal_sheet.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 /// Main letter-writing screen:
-/// - Upper half: scrollable lined paper with aligned handwritten glyphs.
-/// - Lower half: single-character handwriting pad with auto-commit & flight.
+/// - Upper half: scrollable stationery paper (tap anywhere to move cursor).
+/// - Lower half: single-character handwriting pad with calligraphy strokes & flight.
 /// Zero gradients, zero hint texts, zero secondary labels.
 class EditorScreen extends StatefulWidget {
   const EditorScreen({
@@ -40,6 +46,10 @@ class _EditorScreenState extends State<EditorScreen>
   late final AnimationController _cursorBlinkController;
 
   late LetterProject _project;
+  late int _cursorIndex;
+  bool _applyInkToWholeLetter = true;
+  Color? _activePenColor;
+
   double _paperWidth = 360.0;
   int _entryCounter = 0;
 
@@ -50,6 +60,7 @@ class _EditorScreenState extends State<EditorScreen>
   void initState() {
     super.initState();
     _project = widget.initialProject;
+    _cursorIndex = _project.entries.length;
     _entryCounter = _project.entries.length;
     _titleController = TextEditingController(text: _project.title);
     _cursorBlinkController = AnimationController(
@@ -69,6 +80,9 @@ class _EditorScreenState extends State<EditorScreen>
     super.dispose();
   }
 
+  Color get _effectivePadInkColor =>
+      _activePenColor ?? Color(_project.inkColorValue);
+
   void _onPadStateChanged() {
     if (mounted) setState(() {});
   }
@@ -79,12 +93,32 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   Future<void> _saveProject(LetterProject updated) async {
-    setState(() => _project = updated);
+    setState(() {
+      _project = updated;
+      _cursorIndex = _cursorIndex.clamp(0, updated.entries.length);
+    });
     await widget.repository.save(updated);
   }
 
   void _onTitleChanged(String value) {
     _saveProject(_project.copyWith(title: value));
+  }
+
+  PaperMetrics _buildMetrics(double width, {int minLines = 10}) {
+    return PaperMetrics.forWidth(
+      width,
+      style: _project.paperStyle,
+      lineSpacingScale: _project.lineSpacingScale,
+      minLines: minLines,
+    );
+  }
+
+  void _onPaperTapUp(TapUpDetails details, PaperLayoutResult layout) {
+    final int hitIndex =
+        PaperLayoutEngine.hitTestCursorIndex(details.localPosition, layout);
+    setState(() {
+      _cursorIndex = hitIndex.clamp(0, _project.entries.length);
+    });
   }
 
   void _onGlyphCommitted(
@@ -93,25 +127,31 @@ class _EditorScreenState extends State<EditorScreen>
     Rect globalPadBounds,
   ) {
     final String id = _nextEntryId();
+    final int? entryInkOverride =
+        !_applyInkToWholeLetter && _activePenColor != null
+            ? _activePenColor!.toARGB32()
+            : null;
+
     final NormalizedGlyphResult? normalized =
         PaperLayoutEngine.normalizeRawStrokes(
       id: id,
       rawStrokes: rawStrokes,
       padBox: padGuideBox,
+      inkColorValue: entryInkOverride,
     );
     if (normalized == null) return;
 
-    final List<LetterEntry> nextEntries = <LetterEntry>[
-      ..._project.entries,
-      normalized.entry,
-    ];
+    final int insertAt = _cursorIndex.clamp(0, _project.entries.length);
+    final List<LetterEntry> nextEntries = List<LetterEntry>.from(_project.entries)
+      ..insert(insertAt, normalized.entry);
+    final int nextCursor = insertAt + 1;
     final LetterProject updated = _project.copyWith(entries: nextEntries);
 
-    // Compute exact destination rect on the lined paper before flying.
-    final PaperMetrics metrics = PaperMetrics.forWidth(_paperWidth);
+    final PaperMetrics metrics = _buildMetrics(_paperWidth);
     final PaperLayoutResult nextLayout = PaperLayoutEngine.layout(
       entries: nextEntries,
       metrics: metrics,
+      cursorIndex: nextCursor,
     );
     final PlacedEntry? placed = nextLayout.findById(id);
 
@@ -121,7 +161,6 @@ class _EditorScreenState extends State<EditorScreen>
         _paperViewportKey.currentContext?.findRenderObject() as RenderBox?;
 
     if (placed != null && stackBox != null && paperBox != null) {
-      // Auto-scroll paper if the new line is below the visible viewport.
       final double viewportH = paperBox.size.height;
       double scrollOffset =
           _paperScrollController.hasClients ? _paperScrollController.offset : 0.0;
@@ -138,9 +177,18 @@ class _EditorScreenState extends State<EditorScreen>
             curve: Curves.easeOut,
           );
         }
+      } else if (placed.rect.top < scrollOffset) {
+        scrollOffset =
+            (placed.rect.top - metrics.lineHeight * 0.5).clamp(0.0, maxScroll);
+        if (_paperScrollController.hasClients) {
+          _paperScrollController.animateTo(
+            scrollOffset,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+          );
+        }
       }
 
-      // Source rect in stack-local coordinates.
       final Offset globalSourceTopLeft =
           globalPadBounds.topLeft + normalized.rawBounds.topLeft;
       final Offset stackSourceTopLeft =
@@ -148,7 +196,6 @@ class _EditorScreenState extends State<EditorScreen>
       final Rect sourceRect =
           stackSourceTopLeft & normalized.rawBounds.size;
 
-      // Target rect in stack-local coordinates.
       final Offset globalPaperTopLeft = paperBox.localToGlobal(Offset.zero);
       final Offset stackPaperTopLeft =
           stackBox.globalToLocal(globalPaperTopLeft);
@@ -158,18 +205,20 @@ class _EditorScreenState extends State<EditorScreen>
 
       setState(() {
         _project = updated;
+        _cursorIndex = nextCursor;
         _hiddenEntryId = id;
         _activeFlight = FlyingGlyphSpec(
           entry: normalized.entry,
           sourceRect: sourceRect,
           targetRect: targetRect,
-          inkColor: Color(updated.inkColorValue),
+          inkColor: _effectivePadInkColor,
           startStrokeWidth: updated.strokeWidth * 2.1,
           endStrokeWidth: updated.strokeWidth,
         );
       });
       widget.repository.save(updated);
     } else {
+      _cursorIndex = nextCursor;
       _saveProject(updated);
     }
   }
@@ -184,20 +233,20 @@ class _EditorScreenState extends State<EditorScreen>
 
   void _insertSpace() {
     _padController.commitNow();
-    final List<LetterEntry> next = <LetterEntry>[
-      ..._project.entries,
-      LetterEntry.space(_nextEntryId()),
-    ];
+    final int insertAt = _cursorIndex.clamp(0, _project.entries.length);
+    final List<LetterEntry> next = List<LetterEntry>.from(_project.entries)
+      ..insert(insertAt, LetterEntry.space(_nextEntryId()));
+    _cursorIndex = insertAt + 1;
     _saveProject(_project.copyWith(entries: next));
     _scrollToCursor(next);
   }
 
   void _insertNewline() {
     _padController.commitNow();
-    final List<LetterEntry> next = <LetterEntry>[
-      ..._project.entries,
-      LetterEntry.newline(_nextEntryId()),
-    ];
+    final int insertAt = _cursorIndex.clamp(0, _project.entries.length);
+    final List<LetterEntry> next = List<LetterEntry>.from(_project.entries)
+      ..insert(insertAt, LetterEntry.newline(_nextEntryId()));
+    _cursorIndex = insertAt + 1;
     _saveProject(_project.copyWith(entries: next));
     _scrollToCursor(next);
   }
@@ -207,9 +256,11 @@ class _EditorScreenState extends State<EditorScreen>
       _padController.clear();
       return;
     }
-    if (_project.entries.isEmpty) return;
+    if (_cursorIndex <= 0 || _project.entries.isEmpty) return;
+    final int removeAt = (_cursorIndex - 1).clamp(0, _project.entries.length - 1);
     final List<LetterEntry> next = List<LetterEntry>.from(_project.entries)
-      ..removeLast();
+      ..removeAt(removeAt);
+    _cursorIndex = removeAt;
     _saveProject(_project.copyWith(entries: next));
   }
 
@@ -217,9 +268,12 @@ class _EditorScreenState extends State<EditorScreen>
     final RenderBox? paperBox =
         _paperViewportKey.currentContext?.findRenderObject() as RenderBox?;
     if (paperBox == null || !_paperScrollController.hasClients) return;
-    final PaperMetrics metrics = PaperMetrics.forWidth(_paperWidth);
-    final PaperLayoutResult layout =
-        PaperLayoutEngine.layout(entries: entries, metrics: metrics);
+    final PaperMetrics metrics = _buildMetrics(_paperWidth);
+    final PaperLayoutResult layout = PaperLayoutEngine.layout(
+      entries: entries,
+      metrics: metrics,
+      cursorIndex: _cursorIndex,
+    );
     final double viewportH = paperBox.size.height;
     final double targetBottom = layout.cursorPosition.dy + metrics.lineHeight;
     if (targetBottom > _paperScrollController.offset + viewportH) {
@@ -243,18 +297,97 @@ class _EditorScreenState extends State<EditorScreen>
       builder: (BuildContext context) {
         return ColorSwatchSheet(
           initialPaperColor: Color(_project.paperColorValue),
-          initialInkColor: Color(_project.inkColorValue),
-          onChanged: (Color paper, Color ink) {
-            _saveProject(
-              _project.copyWith(
-                paperColorValue: paper.toARGB32(),
-                inkColorValue: ink.toARGB32(),
-              ),
-            );
+          initialInkColor: _effectivePadInkColor,
+          initialApplyInkToWholeLetter: _applyInkToWholeLetter,
+          initialPaperStyle: _project.paperStyle,
+          initialStrokeWidth: _project.strokeWidth,
+          initialLineSpacingScale: _project.lineSpacingScale,
+          onChanged: ({
+            required Color paperColor,
+            required Color inkColor,
+            required bool applyInkToWholeLetter,
+            required PaperStyle paperStyle,
+            required double strokeWidth,
+            required double lineSpacingScale,
+          }) {
+            _applyInkToWholeLetter = applyInkToWholeLetter;
+            if (applyInkToWholeLetter) {
+              _activePenColor = null;
+              _saveProject(
+                _project.copyWith(
+                  paperColorValue: paperColor.toARGB32(),
+                  inkColorValue: inkColor.toARGB32(),
+                  paperStyle: paperStyle,
+                  strokeWidth: strokeWidth,
+                  lineSpacingScale: lineSpacingScale,
+                ),
+              );
+            } else {
+              _activePenColor = inkColor;
+              _saveProject(
+                _project.copyWith(
+                  paperColorValue: paperColor.toARGB32(),
+                  paperStyle: paperStyle,
+                  strokeWidth: strokeWidth,
+                  lineSpacingScale: lineSpacingScale,
+                ),
+              );
+            }
           },
         );
       },
     );
+  }
+
+  void _openSealSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppPalette.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+      ),
+      builder: (BuildContext context) {
+        return SealSheet(
+          initialSeal: _project.seal,
+          paperColor: Color(_project.paperColorValue),
+          onChanged: (LetterSeal seal) {
+            _saveProject(_project.copyWith(seal: seal));
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _exportJsonBackup() async {
+    _padController.commitNow();
+    final String jsonText = _project.toJsonString();
+    await Clipboard.setData(ClipboardData(text: jsonText));
+    if (kIsWeb) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('JSON'),
+            duration: Duration(milliseconds: 900),
+          ),
+        );
+      }
+      return;
+    }
+    try {
+      final Directory dir = await getTemporaryDirectory();
+      final String safeName =
+          _project.title.trim().isEmpty ? _project.id : _project.title.trim();
+      final File file = File('${dir.path}/$safeName.handletter.json');
+      await file.writeAsString(jsonText, flush: true);
+      await SharePlus.instance.share(
+        ShareParams(
+          files: <XFile>[XFile(file.path, mimeType: 'application/json')],
+        ),
+      );
+    } catch (_) {
+      // Clipboard already holds the JSON fallback.
+    }
   }
 
   void _openExportPreview() {
@@ -272,7 +405,8 @@ class _EditorScreenState extends State<EditorScreen>
   @override
   Widget build(BuildContext context) {
     final Color paperColor = Color(_project.paperColorValue);
-    final Color inkColor = Color(_project.inkColorValue);
+    final Color projectInkColor = Color(_project.inkColorValue);
+    final Color padInkColor = _effectivePadInkColor;
 
     return Scaffold(
       backgroundColor: AppPalette.appBackground,
@@ -302,10 +436,10 @@ class _EditorScreenState extends State<EditorScreen>
           ),
         ),
         actions: <Widget>[
-          // Color button showing overlapping live paper & ink solid swatches.
+          // Color & stationery style button.
           Semantics(
             button: true,
-            label: '自定义颜色',
+            label: '纸张与笔色',
             child: IconButton(
               key: AppKeys.editorColorButton,
               onPressed: _openColorSheet,
@@ -336,7 +470,7 @@ class _EditorScreenState extends State<EditorScreen>
                         width: 17,
                         height: 17,
                         decoration: BoxDecoration(
-                          color: inkColor,
+                          color: padInkColor,
                           shape: BoxShape.circle,
                           border: Border.all(
                             color: AppPalette.surface,
@@ -350,6 +484,34 @@ class _EditorScreenState extends State<EditorScreen>
               ),
             ),
           ),
+
+          // Red seal toggle / editor.
+          IconButton(
+            key: AppKeys.editorSealButton,
+            onPressed: _openSealSheet,
+            icon: Icon(
+              Icons.verified_outlined,
+              size: 21,
+              color: _project.seal.enabled
+                  ? Color(_project.seal.colorValue)
+                  : AppPalette.iconPrimary,
+            ),
+            tooltip: '印章',
+          ),
+
+          // JSON backup export.
+          IconButton(
+            key: AppKeys.editorShareJsonButton,
+            onPressed: _exportJsonBackup,
+            icon: const Icon(
+              Icons.code,
+              size: 20,
+              color: AppPalette.iconPrimary,
+            ),
+            tooltip: '导出JSON',
+          ),
+
+          // Video & PNG export.
           IconButton(
             key: AppKeys.editorExportButton,
             onPressed: _hasAnyGlyph ? _openExportPreview : null,
@@ -359,9 +521,9 @@ class _EditorScreenState extends State<EditorScreen>
                   ? AppPalette.iconPrimary
                   : AppPalette.iconMuted.withValues(alpha: 0.4),
             ),
-            tooltip: '导出视频',
+            tooltip: '导出视频与长图',
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 2),
         ],
       ),
       body: SafeArea(
@@ -371,7 +533,7 @@ class _EditorScreenState extends State<EditorScreen>
           children: <Widget>[
             Column(
               children: <Widget>[
-                // UPPER HALF: Scrollable Lined Paper.
+                // UPPER HALF: Scrollable Stationery Paper (tap to move cursor).
                 Expanded(
                   flex: 54,
                   child: Container(
@@ -384,7 +546,7 @@ class _EditorScreenState extends State<EditorScreen>
                     child: LayoutBuilder(
                       builder: (BuildContext context, BoxConstraints box) {
                         _paperWidth = box.maxWidth;
-                        final PaperMetrics metrics = PaperMetrics.forWidth(
+                        final PaperMetrics metrics = _buildMetrics(
                           box.maxWidth,
                           minLines: (box.maxHeight / 38.0).ceil() + 2,
                         );
@@ -392,6 +554,7 @@ class _EditorScreenState extends State<EditorScreen>
                             PaperLayoutEngine.layout(
                           entries: _project.entries,
                           metrics: metrics,
+                          cursorIndex: _cursorIndex,
                         );
                         final double canvasHeight = math.max(
                           box.maxHeight,
@@ -402,22 +565,28 @@ class _EditorScreenState extends State<EditorScreen>
                           key: AppKeys.editorLinedPaper,
                           controller: _paperScrollController,
                           physics: const ClampingScrollPhysics(),
-                          child: AnimatedBuilder(
-                            animation: _cursorBlinkController,
-                            builder: (BuildContext context, Widget? _) {
-                              return CustomPaint(
-                                size: Size(box.maxWidth, canvasHeight),
-                                painter: LinedPaperPainter(
-                                  layout: layout,
-                                  paperColor: paperColor,
-                                  inkColor: inkColor,
-                                  strokeWidth: _project.strokeWidth,
-                                  hiddenEntryId: _hiddenEntryId,
-                                  showCursor: true,
-                                  cursorOpacity: _cursorBlinkController.value,
-                                ),
-                              );
-                            },
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTapUp: (TapUpDetails d) =>
+                                _onPaperTapUp(d, layout),
+                            child: AnimatedBuilder(
+                              animation: _cursorBlinkController,
+                              builder: (BuildContext context, Widget? _) {
+                                return CustomPaint(
+                                  size: Size(box.maxWidth, canvasHeight),
+                                  painter: LinedPaperPainter(
+                                    layout: layout,
+                                    paperColor: paperColor,
+                                    inkColor: projectInkColor,
+                                    strokeWidth: _project.strokeWidth,
+                                    seal: _project.seal,
+                                    hiddenEntryId: _hiddenEntryId,
+                                    showCursor: true,
+                                    cursorOpacity: _cursorBlinkController.value,
+                                  ),
+                                );
+                              },
+                            ),
                           ),
                         );
                       },
@@ -460,8 +629,7 @@ class _EditorScreenState extends State<EditorScreen>
                         key: AppKeys.actionBackspace,
                         icon: Icons.backspace_outlined,
                         semanticLabel: '退格',
-                        enabled: _padController.hasStrokes ||
-                            _project.entries.isNotEmpty,
+                        enabled: _padController.hasStrokes || _cursorIndex > 0,
                         onTap: _backspace,
                       ),
                       _ActionIconButton(
@@ -481,7 +649,7 @@ class _EditorScreenState extends State<EditorScreen>
                   child: HandwritingPad(
                     key: AppKeys.editorHandwritingPad,
                     paperColor: paperColor,
-                    inkColor: inkColor,
+                    inkColor: padInkColor,
                     strokeWidth: _project.strokeWidth,
                     controller: _padController,
                     onGlyphCommitted: _onGlyphCommitted,

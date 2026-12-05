@@ -2,6 +2,7 @@ package com.handwrittenletter.handwritten_letter
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Handler
@@ -14,12 +15,14 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
 /**
- * Native Android H.264 MP4 encoder backed by MediaCodec + MediaMuxer.
+ * Native Android H.264 MP4 encoder backed by MediaCodec + MediaMuxer,
+ * with optional WAV -> AAC audio track muxing.
  */
 class VideoEncoderHandler : MethodChannel.MethodCallHandler {
     companion object {
         const val CHANNEL_NAME = "com.handwrittenletter/video_encoder"
-        private const val MIME_TYPE = MediaFormat.MIMETYPE_VIDEO_AVC
+        private const val VIDEO_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
+        private const val AUDIO_MIME = MediaFormat.MIMETYPE_AUDIO_AAC
         private const val TIMEOUT_US = 10_000L
 
         fun register(messenger: BinaryMessenger) {
@@ -38,7 +41,9 @@ class VideoEncoderHandler : MethodChannel.MethodCallHandler {
     private var width = 0
     private var height = 0
     private var fps = 30
-    private var outputPath: String? = null
+    private var finalOutputPath: String? = null
+    private var videoOutputPath: String? = null
+    private var audioPath: String? = null
     private var usePlanar = false
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -48,11 +53,12 @@ class VideoEncoderHandler : MethodChannel.MethodCallHandler {
                 val h = call.argument<Int>("height")
                 val f = call.argument<Int>("fps")
                 val path = call.argument<String>("outputPath")
+                val audio = call.argument<String>("audioPath")
                 if (w == null || h == null || f == null || path == null) {
                     result.error("INVALID_ARGS", "Missing start arguments", null)
                     return
                 }
-                executor.execute { startEncoder(w, h, f, path, result) }
+                executor.execute { startEncoder(w, h, f, path, audio, result) }
             }
 
             "appendFrame" -> {
@@ -85,18 +91,22 @@ class VideoEncoderHandler : MethodChannel.MethodCallHandler {
         h: Int,
         f: Int,
         path: String,
+        audio: String?,
         result: MethodChannel.Result
     ) {
         releaseResources()
         try {
-            val outFile = File(path)
-            if (outFile.exists()) outFile.delete()
+            val hasAudio = !audio.isNullOrEmpty() && File(audio).exists()
+            val targetVideoPath = if (hasAudio) "$path.video.mp4" else path
 
-            val encoder = MediaCodec.createEncoderByType(MIME_TYPE)
+            File(path).let { if (it.exists()) it.delete() }
+            File(targetVideoPath).let { if (it.exists()) it.delete() }
+
+            val encoder = MediaCodec.createEncoderByType(VIDEO_MIME)
             val colorFormat = selectColorFormat(encoder)
             usePlanar = (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
 
-            val format = MediaFormat.createVideoFormat(MIME_TYPE, w, h).apply {
+            val format = MediaFormat.createVideoFormat(VIDEO_MIME, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
                 setInteger(MediaFormat.KEY_BIT_RATE, w * h * 6)
                 setInteger(MediaFormat.KEY_FRAME_RATE, f)
@@ -106,14 +116,16 @@ class VideoEncoderHandler : MethodChannel.MethodCallHandler {
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoder.start()
 
-            val mediaMuxer = MediaMuxer(path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val mediaMuxer = MediaMuxer(targetVideoPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
             codec = encoder
             muxer = mediaMuxer
             width = w
             height = h
             fps = f
-            outputPath = path
+            finalOutputPath = path
+            videoOutputPath = targetVideoPath
+            audioPath = if (hasAudio) audio else null
             trackIndex = -1
             muxerStarted = false
 
@@ -125,7 +137,7 @@ class VideoEncoderHandler : MethodChannel.MethodCallHandler {
     }
 
     private fun selectColorFormat(encoder: MediaCodec): Int {
-        val caps = encoder.codecInfo.getCapabilitiesForType(MIME_TYPE)
+        val caps = encoder.codecInfo.getCapabilitiesForType(VIDEO_MIME)
         val formats = caps.colorFormats
         return when {
             formats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) ->
@@ -168,8 +180,10 @@ class VideoEncoderHandler : MethodChannel.MethodCallHandler {
 
     private fun finishEncoder(result: MethodChannel.Result) {
         val encoder = codec
-        val path = outputPath
-        if (encoder == null || path == null) {
+        val finalPath = finalOutputPath
+        val vidPath = videoOutputPath
+        val wavPath = audioPath
+        if (encoder == null || finalPath == null || vidPath == null) {
             mainHandler.post { result.error("NOT_STARTED", "Encoder not started", null) }
             return
         }
@@ -190,10 +204,173 @@ class VideoEncoderHandler : MethodChannel.MethodCallHandler {
             )
             drainEncoder(encoder, endOfStream = true)
             releaseResources()
-            mainHandler.post { result.success(path) }
+
+            if (!wavPath.isNullOrEmpty() && vidPath != finalPath) {
+                val muxed = muxVideoAndWavAudio(vidPath, wavPath, finalPath)
+                if (muxed) {
+                    File(vidPath).delete()
+                } else {
+                    File(finalPath).delete()
+                    File(vidPath).renameTo(File(finalPath))
+                }
+            }
+
+            mainHandler.post { result.success(finalPath) }
         } catch (e: Exception) {
             releaseResources()
             mainHandler.post { result.error("FINISH_FAILED", e.message, null) }
+        }
+    }
+
+    /**
+     * Two-pass deadlock-free muxer: copies encoded H.264 video track and encodes
+     * 16-bit mono 44.1kHz PCM WAV bytes into an AAC audio track in the output MP4.
+     */
+    private fun muxVideoAndWavAudio(
+        videoMp4Path: String,
+        wavPath: String,
+        outputPath: String
+    ): Boolean {
+        val wavBytes = try {
+            File(wavPath).readBytes()
+        } catch (_: Exception) {
+            return false
+        }
+        if (wavBytes.size <= 44) return false
+        val pcmBytes = wavBytes.copyOfRange(44, wavBytes.size)
+
+        var extractor: MediaExtractor? = null
+        var audioEncoder: MediaCodec? = null
+        var outMuxer: MediaMuxer? = null
+        var outMuxerStarted = false
+
+        try {
+            extractor = MediaExtractor().apply { setDataSource(videoMp4Path) }
+            var srcVideoIdx = -1
+            var videoFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/")) {
+                    srcVideoIdx = i
+                    videoFormat = fmt
+                    break
+                }
+            }
+            if (srcVideoIdx < 0 || videoFormat == null) return false
+            extractor.selectTrack(srcVideoIdx)
+
+            val sampleRate = 44100
+            val channelCount = 1
+            val audioFormat = MediaFormat.createAudioFormat(AUDIO_MIME, sampleRate, channelCount).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 96_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+
+            audioEncoder = MediaCodec.createEncoderByType(AUDIO_MIME)
+            audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            audioEncoder.start()
+
+            // Pre-encode all PCM samples into AAC packets so we know outputFormat cleanly.
+            val aacPackets = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
+            var encodedAudioFormat: MediaFormat? = null
+            val info = MediaCodec.BufferInfo()
+            var pcmOffset = 0
+            var totalSamplesFed = 0L
+            var inputDone = false
+            var outputDone = false
+
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inIdx = audioEncoder.dequeueInputBuffer(TIMEOUT_US)
+                    if (inIdx >= 0) {
+                        val buf = audioEncoder.getInputBuffer(inIdx)
+                        buf?.clear()
+                        if (pcmOffset >= pcmBytes.size) {
+                            audioEncoder.queueInputBuffer(
+                                inIdx,
+                                0,
+                                0,
+                                totalSamplesFed * 1_000_000L / sampleRate,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            inputDone = true
+                        } else {
+                            val chunk = minOf(buf?.remaining() ?: 4096, pcmBytes.size - pcmOffset)
+                            buf?.put(pcmBytes, pcmOffset, chunk)
+                            val ptsUs = totalSamplesFed * 1_000_000L / sampleRate
+                            audioEncoder.queueInputBuffer(inIdx, 0, chunk, ptsUs, 0)
+                            pcmOffset += chunk
+                            totalSamplesFed += (chunk / 2)
+                        }
+                    }
+                }
+
+                val outIdx = audioEncoder.dequeueOutputBuffer(info, TIMEOUT_US)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        encodedAudioFormat = audioEncoder.outputFormat
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = audioEncoder.getOutputBuffer(outIdx)
+                        if (outBuf != null &&
+                            info.size > 0 &&
+                            (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                        ) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val data = ByteArray(info.size)
+                            outBuf.get(data)
+                            val copyInfo = MediaCodec.BufferInfo().apply {
+                                set(0, info.size, info.presentationTimeUs, info.flags)
+                            }
+                            aacPackets.add(Pair(data, copyInfo))
+                        }
+                        audioEncoder.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (encodedAudioFormat == null) return false
+
+            outMuxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val dstVideoTrack = outMuxer.addTrack(videoFormat)
+            val dstAudioTrack = outMuxer.addTrack(encodedAudioFormat)
+            outMuxer.start()
+            outMuxerStarted = true
+
+            // Write video samples.
+            val videoBuf = ByteBuffer.allocate(512 * 1024)
+            val videoInfo = MediaCodec.BufferInfo()
+            while (true) {
+                val sampleSize = extractor.readSampleData(videoBuf, 0)
+                if (sampleSize < 0) break
+                videoInfo.offset = 0
+                videoInfo.size = sampleSize
+                videoInfo.presentationTimeUs = extractor.sampleTime
+                videoInfo.flags = extractor.sampleFlags
+                outMuxer.writeSampleData(dstVideoTrack, videoBuf, videoInfo)
+                extractor.advance()
+            }
+
+            // Write AAC audio samples.
+            for ((bytes, pktInfo) in aacPackets) {
+                outMuxer.writeSampleData(dstAudioTrack, ByteBuffer.wrap(bytes), pktInfo)
+            }
+
+            return true
+        } catch (_: Exception) {
+            return false
+        } finally {
+            try { extractor?.release() } catch (_: Exception) {}
+            try { audioEncoder?.stop() } catch (_: Exception) {}
+            try { audioEncoder?.release() } catch (_: Exception) {}
+            try { if (outMuxerStarted) outMuxer?.stop() } catch (_: Exception) {}
+            try { outMuxer?.release() } catch (_: Exception) {}
         }
     }
 
@@ -273,24 +450,10 @@ class VideoEncoderHandler : MethodChannel.MethodCallHandler {
     }
 
     private fun releaseResources() {
-        try {
-            codec?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            codec?.release()
-        } catch (_: Exception) {
-        }
-        try {
-            if (muxerStarted) {
-                muxer?.stop()
-            }
-        } catch (_: Exception) {
-        }
-        try {
-            muxer?.release()
-        } catch (_: Exception) {
-        }
+        try { codec?.stop() } catch (_: Exception) {}
+        try { codec?.release() } catch (_: Exception) {}
+        try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
+        try { muxer?.release() } catch (_: Exception) {}
         codec = null
         muxer = null
         muxerStarted = false

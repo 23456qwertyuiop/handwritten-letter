@@ -5,14 +5,16 @@ import 'package:handwritten_letter/core/theme/app_palette.dart';
 import 'package:handwritten_letter/engine/paper_layout_engine.dart';
 import 'package:handwritten_letter/models/letter_project.dart';
 
-/// Shared renderer for flat lined paper and handwritten glyphs.
-/// Used by the editor, home thumbnails, playback preview, and MP4 exporter.
+/// Shared renderer for flat stationery paper (lined/grid/vertical/dot),
+/// calligraphic strokes, per-glyph ink colors, blinking cursor, and red seal.
 class LinedPaperPainter extends CustomPainter {
   const LinedPaperPainter({
     required this.layout,
     required this.paperColor,
     required this.inkColor,
     required this.strokeWidth,
+    this.seal,
+    this.sealProgress = 1.0,
     this.hiddenEntryId,
     this.playbackUnitLimit,
     this.showCursor = false,
@@ -24,12 +26,15 @@ class LinedPaperPainter extends CustomPainter {
   final Color paperColor;
   final Color inkColor;
   final double strokeWidth;
+  final LetterSeal? seal;
+
+  /// 0.0 = hidden, 0..1 = stamping animation, 1.0 = settled.
+  final double sealProgress;
 
   /// Entry ID temporarily hidden while flying from the handwriting pad.
   final String? hiddenEntryId;
 
-  /// When non-null, draws only the first [playbackUnitLimit] stroke segments
-  /// (fractional part interpolates the active segment smoothly).
+  /// When non-null, draws only the first [playbackUnitLimit] stroke segments.
   final double? playbackUnitLimit;
 
   final bool showCursor;
@@ -47,6 +52,8 @@ class LinedPaperPainter extends CustomPainter {
       paperColor: paperColor,
       inkColor: inkColor,
       strokeWidth: strokeWidth,
+      seal: seal,
+      sealProgress: sealProgress,
       hiddenEntryId: hiddenEntryId,
       playbackUnitLimit: playbackUnitLimit,
       showCursor: showCursor,
@@ -56,7 +63,7 @@ class LinedPaperPainter extends CustomPainter {
   }
 
   /// Static painting routine callable both from [CustomPainter] and offscreen
-  /// [PictureRecorder] during MP4 export.
+  /// [PictureRecorder] during PNG / MP4 export.
   static double? paintPaper({
     required Canvas canvas,
     required Size size,
@@ -64,6 +71,8 @@ class LinedPaperPainter extends CustomPainter {
     required Color paperColor,
     required Color inkColor,
     required double strokeWidth,
+    LetterSeal? seal,
+    double sealProgress = 1.0,
     String? hiddenEntryId,
     double? playbackUnitLimit,
     bool showCursor = false,
@@ -73,53 +82,23 @@ class LinedPaperPainter extends CustomPainter {
     final PaperMetrics m = layout.metrics;
 
     // 1. Flat solid paper background (strictly no gradients).
-    final Paint bgPaint = Paint()..color = paperColor;
-    canvas.drawRect(Offset.zero & size, bgPaint);
+    canvas.drawRect(Offset.zero & size, Paint()..color = paperColor);
 
     canvas.save();
     if (scrollOffsetY != 0.0) {
       canvas.translate(0, -scrollOffsetY);
     }
 
-    // 2. Horizontal ruled lines across visible vertical span.
-    final Paint linePaint = Paint()
-      ..color = AppPalette.ruledLineColor(paperColor)
-      ..strokeWidth = 1.0;
-
-    final int totalVisibleLines = math.max(
-      layout.lineCount,
-      ((size.height + scrollOffsetY - m.paddingTop) / m.lineHeight).ceil() + 2,
+    // 2. Draw stationery ruling / grid / vertical columns / dots.
+    _paintStationeryBackground(
+      canvas: canvas,
+      size: size,
+      layout: layout,
+      paperColor: paperColor,
+      scrollOffsetY: scrollOffsetY,
     );
 
-    for (int i = 1; i <= totalVisibleLines; i++) {
-      final double y = m.paddingTop + i * m.lineHeight;
-      if (y < scrollOffsetY - m.lineHeight ||
-          y > scrollOffsetY + size.height + m.lineHeight) {
-        continue;
-      }
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), linePaint);
-    }
-
-    // 3. Subtle left margin vertical rule.
-    final Paint marginPaint = Paint()
-      ..color = AppPalette.marginLineColor(paperColor)
-      ..strokeWidth = 1.0;
-    final double marginX = math.max(8.0, m.paddingLeft * 0.68);
-    canvas.drawLine(
-      Offset(marginX, scrollOffsetY),
-      Offset(marginX, scrollOffsetY + size.height),
-      marginPaint,
-    );
-
-    // 4. Handwritten glyphs.
-    final Paint inkPaint = Paint()
-      ..color = inkColor
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..style = PaintingStyle.stroke
-      ..isAntiAlias = true;
-
+    // 3. Draw handwritten calligraphic glyphs.
     double? activePenY;
     double remainingUnits = playbackUnitLimit ?? double.infinity;
 
@@ -133,8 +112,12 @@ class LinedPaperPainter extends CustomPainter {
 
       final Rect rect = placed.rect;
       final bool isVisible =
-          rect.bottom >= scrollOffsetY - m.lineHeight &&
-          rect.top <= scrollOffsetY + size.height + m.lineHeight;
+          rect.bottom >= scrollOffsetY - m.lineHeight * 1.5 &&
+          rect.top <= scrollOffsetY + size.height + m.lineHeight * 1.5;
+
+      final Color glyphInk = placed.entry.inkColorValue != null
+          ? Color(placed.entry.inkColorValue!)
+          : inkColor;
 
       for (final GlyphStroke stroke in placed.entry.strokes) {
         final List<StrokePoint> pts = stroke.points;
@@ -143,19 +126,25 @@ class LinedPaperPainter extends CustomPainter {
         final int strokeUnits = math.max(1, pts.length - 1);
         if (playbackUnitLimit == null || remainingUnits >= strokeUnits) {
           if (isVisible) {
-            drawNormalizedStroke(canvas, pts, rect, inkPaint);
+            drawCalligraphicNormalizedStroke(
+              canvas,
+              pts,
+              rect,
+              glyphInk,
+              strokeWidth,
+            );
           }
           if (playbackUnitLimit != null) {
             remainingUnits -= strokeUnits;
             activePenY = rect.center.dy;
           }
         } else {
-          // Partial stroke for smooth stroke-by-stroke playback.
-          final Offset? tip = drawPartialNormalizedStroke(
+          final Offset? tip = drawPartialCalligraphicStroke(
             canvas,
             pts,
             rect,
-            inkPaint,
+            glyphInk,
+            strokeWidth,
             remainingUnits,
             shouldDraw: isVisible,
           );
@@ -166,66 +155,215 @@ class LinedPaperPainter extends CustomPainter {
       }
     }
 
+    // 4. Optional red cinnabar seal at the end of the letter.
+    if (seal != null && seal.enabled && sealProgress > 0.001) {
+      _paintSeal(
+        canvas: canvas,
+        rect: layout.sealRect,
+        seal: seal,
+        progress: sealProgress,
+      );
+      if (playbackUnitLimit != null && sealProgress < 1.0) {
+        activePenY = layout.sealRect.center.dy;
+      }
+    }
+
     // 5. Blinking cursor in editor mode.
     if (showCursor && cursorOpacity > 0.01) {
       final Paint cursorPaint = Paint()
-        ..color = inkColor.withValues(alpha: 0.72 * cursorOpacity)
+        ..color = inkColor.withValues(alpha: 0.78 * cursorOpacity)
         ..strokeWidth = 2.0
         ..strokeCap = StrokeCap.round;
       final Offset c = layout.cursorPosition;
-      canvas.drawLine(
-        Offset(c.dx, c.dy + 2),
-        Offset(c.dx, c.dy + m.glyphBoxSize - 2),
-        cursorPaint,
-      );
+      if (layout.isVerticalCursor) {
+        final double barW = m.gridCellSize * 0.64;
+        canvas.drawLine(
+          Offset(c.dx, c.dy),
+          Offset(c.dx + barW, c.dy),
+          cursorPaint,
+        );
+      } else {
+        final double barH = m.paperStyle == PaperStyle.grid
+            ? m.gridCellSize * 0.72
+            : m.glyphBoxSize - 2;
+        canvas.drawLine(
+          Offset(c.dx, c.dy + 2),
+          Offset(c.dx, c.dy + barH),
+          cursorPaint,
+        );
+      }
     }
 
     canvas.restore();
     return activePenY;
   }
 
-  /// Draws a smooth quadratic Bezier path for a normalized stroke inside [rect].
-  static void drawNormalizedStroke(
+  static void _paintStationeryBackground({
+    required Canvas canvas,
+    required Size size,
+    required PaperLayoutResult layout,
+    required Color paperColor,
+    required double scrollOffsetY,
+  }) {
+    final PaperMetrics m = layout.metrics;
+    final Color lineColor = AppPalette.ruledLineColor(paperColor);
+    final Paint linePaint = Paint()
+      ..color = lineColor
+      ..strokeWidth = 1.0;
+
+    switch (m.paperStyle) {
+      case PaperStyle.lined:
+        final int totalLines = math.max(
+          layout.lineCount,
+          ((size.height + scrollOffsetY - m.paddingTop) / m.lineHeight).ceil() +
+              2,
+        );
+        for (int i = 1; i <= totalLines; i++) {
+          final double y = m.paddingTop + i * m.lineHeight;
+          if (y < scrollOffsetY - m.lineHeight ||
+              y > scrollOffsetY + size.height + m.lineHeight) {
+            continue;
+          }
+          canvas.drawLine(Offset(0, y), Offset(size.width, y), linePaint);
+        }
+        final Paint marginPaint = Paint()
+          ..color = AppPalette.marginLineColor(paperColor)
+          ..strokeWidth = 1.0;
+        final double marginX = math.max(8.0, m.paddingLeft * 0.68);
+        canvas.drawLine(
+          Offset(marginX, scrollOffsetY),
+          Offset(marginX, scrollOffsetY + size.height),
+          marginPaint,
+        );
+        break;
+
+      case PaperStyle.grid:
+        final double cell = m.gridCellSize;
+        final double rowStride = cell + m.gridRowGap;
+        final int totalRows = math.max(
+          layout.lineCount,
+          ((size.height + scrollOffsetY - m.paddingTop) / rowStride).ceil() + 2,
+        );
+        final double left = m.paddingLeft;
+        final double right = left + m.gridColumns * cell;
+        final Paint boxPaint = Paint()
+          ..color = lineColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0;
+
+        for (int r = 0; r < totalRows; r++) {
+          final double top = m.paddingTop + r * rowStride;
+          if (top + cell < scrollOffsetY - rowStride ||
+              top > scrollOffsetY + size.height + rowStride) {
+            continue;
+          }
+          // Outer row strip frame.
+          canvas.drawRect(Rect.fromLTRB(left, top, right, top + cell), boxPaint);
+          // Inner vertical dividers.
+          for (int c = 1; c < m.gridColumns; c++) {
+            final double x = left + c * cell;
+            canvas.drawLine(Offset(x, top), Offset(x, top + cell), linePaint);
+          }
+        }
+        break;
+
+      case PaperStyle.vertical:
+        final double colW = m.gridCellSize;
+        final double bandH = m.verticalBandHeight;
+        final double bandGap = colW * 0.7;
+        final int totalBands = math.max(
+          layout.lineCount,
+          ((size.height + scrollOffsetY - m.paddingTop) / (bandH + bandGap))
+                  .ceil() +
+              1,
+        );
+        final double left = m.paddingLeft;
+        final double right = left + m.gridColumns * colW;
+        final Paint framePaint = Paint()
+          ..color = AppPalette.marginLineColor(paperColor)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2;
+
+        for (int b = 0; b < totalBands; b++) {
+          final double top = m.paddingTop + b * (bandH + bandGap);
+          final double bottom = top + bandH;
+          if (bottom < scrollOffsetY - bandGap ||
+              top > scrollOffsetY + size.height + bandGap) {
+            continue;
+          }
+          canvas.drawRect(Rect.fromLTRB(left, top, right, bottom), framePaint);
+          for (int c = 1; c < m.gridColumns; c++) {
+            final double x = left + c * colW;
+            canvas.drawLine(Offset(x, top), Offset(x, bottom), linePaint);
+          }
+        }
+        break;
+
+      case PaperStyle.dot:
+        final double step = math.max(18.0, m.lineHeight * 0.55);
+        final Paint dotPaint = Paint()..color = lineColor;
+        final double startY =
+            math.max(m.paddingTop, (scrollOffsetY / step).floor() * step);
+        final double endY = scrollOffsetY + size.height + step;
+        for (double y = startY; y <= endY; y += step) {
+          for (double x = m.paddingLeft; x <= size.width - m.paddingRight; x += step) {
+            canvas.drawCircle(Offset(x, y), 1.15, dotPaint);
+          }
+        }
+        break;
+    }
+  }
+
+  /// Draws a variable-width calligraphic stroke inside [rect].
+  static void drawCalligraphicNormalizedStroke(
     Canvas canvas,
     List<StrokePoint> pts,
     Rect rect,
-    Paint paint,
+    Color color,
+    double baseStrokeWidth,
   ) {
     if (pts.isEmpty) return;
     if (pts.length == 1) {
       final Offset p = _mapPoint(pts.first, rect);
-      canvas.drawCircle(p, paint.strokeWidth * 0.5, Paint()..color = paint.color);
+      final double r = (baseStrokeWidth * pts.first.w * 0.5).clamp(0.6, 12.0);
+      canvas.drawCircle(p, r, Paint()..color = color);
       return;
     }
 
-    final Path path = Path();
-    Offset p0 = _mapPoint(pts.first, rect);
-    path.moveTo(p0.dx, p0.dy);
+    final Paint segPaint = Paint()
+      ..color = color
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..style = PaintingStyle.stroke
+      ..isAntiAlias = true;
 
-    if (pts.length == 2) {
-      final Offset p1 = _mapPoint(pts[1], rect);
-      path.lineTo(p1.dx, p1.dy);
-      canvas.drawPath(path, paint);
-      return;
-    }
+    Offset prevMid = _mapPoint(pts.first, rect);
+    for (int i = 0; i < pts.length - 1; i++) {
+      final StrokePoint a = pts[i];
+      final StrokePoint b = pts[i + 1];
+      final Offset pA = _mapPoint(a, rect);
+      final Offset pB = _mapPoint(b, rect);
+      final Offset nextMid =
+          i == pts.length - 2 ? pB : Offset((pA.dx + pB.dx) * 0.5, (pA.dy + pB.dy) * 0.5);
 
-    for (int i = 1; i < pts.length - 1; i++) {
-      final Offset curr = _mapPoint(pts[i], rect);
-      final Offset next = _mapPoint(pts[i + 1], rect);
-      final Offset mid = Offset((curr.dx + next.dx) * 0.5, (curr.dy + next.dy) * 0.5);
-      path.quadraticBezierTo(curr.dx, curr.dy, mid.dx, mid.dy);
+      final double w = (baseStrokeWidth * ((a.w + b.w) * 0.5)).clamp(0.8, 16.0);
+      segPaint.strokeWidth = w;
+
+      final Path path = Path()
+        ..moveTo(prevMid.dx, prevMid.dy)
+        ..quadraticBezierTo(pA.dx, pA.dy, nextMid.dx, nextMid.dy);
+      canvas.drawPath(path, segPaint);
+      prevMid = nextMid;
     }
-    final Offset last = _mapPoint(pts.last, rect);
-    path.lineTo(last.dx, last.dy);
-    canvas.drawPath(path, paint);
   }
 
-  /// Draws a fractional prefix of [pts] up to [units] segments and returns tip.
-  static Offset? drawPartialNormalizedStroke(
+  /// Draws a fractional prefix of [pts] up to [units] segments with calligraphy widths.
+  static Offset? drawPartialCalligraphicStroke(
     Canvas canvas,
     List<StrokePoint> pts,
     Rect rect,
-    Paint paint,
+    Color color,
+    double baseStrokeWidth,
     double units, {
     required bool shouldDraw,
   }) {
@@ -235,8 +373,8 @@ class LinedPaperPainter extends CustomPainter {
       if (shouldDraw) {
         canvas.drawCircle(
           p,
-          paint.strokeWidth * 0.5,
-          Paint()..color = paint.color,
+          (baseStrokeWidth * pts.first.w * 0.5).clamp(0.6, 12.0),
+          Paint()..color = color,
         );
       }
       return p;
@@ -245,33 +383,133 @@ class LinedPaperPainter extends CustomPainter {
     final int wholeSegments = units.floor().clamp(0, pts.length - 1);
     final double frac = (units - wholeSegments).clamp(0.0, 1.0);
 
-    final List<Offset> mapped = <Offset>[];
-    for (int i = 0; i <= wholeSegments; i++) {
-      mapped.add(_mapPoint(pts[i], rect));
-    }
+    final List<StrokePoint> partial = <StrokePoint>[
+      for (int i = 0; i <= wholeSegments; i++) pts[i],
+    ];
     if (wholeSegments < pts.length - 1 && frac > 0) {
-      final Offset a = _mapPoint(pts[wholeSegments], rect);
-      final Offset b = _mapPoint(pts[wholeSegments + 1], rect);
-      mapped.add(Offset.lerp(a, b, frac)!);
+      final StrokePoint a = pts[wholeSegments];
+      final StrokePoint b = pts[wholeSegments + 1];
+      partial.add(
+        StrokePoint(
+          x: a.x + (b.x - a.x) * frac,
+          y: a.y + (b.y - a.y) * frac,
+          tMs: a.tMs,
+          w: a.w + (b.w - a.w) * frac,
+        ),
+      );
     }
 
-    if (shouldDraw && mapped.length >= 2) {
-      final Path path = Path()..moveTo(mapped.first.dx, mapped.first.dy);
-      for (int i = 1; i < mapped.length - 1; i++) {
-        final Offset curr = mapped[i];
-        final Offset next = mapped[i + 1];
-        path.quadraticBezierTo(
-          curr.dx,
-          curr.dy,
-          (curr.dx + next.dx) * 0.5,
-          (curr.dy + next.dy) * 0.5,
-        );
+    if (shouldDraw) {
+      drawCalligraphicNormalizedStroke(
+        canvas,
+        partial,
+        rect,
+        color,
+        baseStrokeWidth,
+      );
+    }
+    return _mapPoint(partial.last, rect);
+  }
+
+  static void _paintSeal({
+    required Canvas canvas,
+    required Rect rect,
+    required LetterSeal seal,
+    required double progress,
+  }) {
+    final double eased = Curves.easeOutBack.transform(progress.clamp(0.0, 1.0));
+    final double scale = 1.55 - 0.55 * eased;
+    final double opacity = (progress * 1.4).clamp(0.0, 1.0);
+    final Color sealColor = Color(seal.colorValue).withValues(alpha: opacity);
+
+    canvas.save();
+    canvas.translate(rect.center.dx, rect.center.dy);
+    canvas.scale(scale, scale);
+    canvas.translate(-rect.center.dx, -rect.center.dy);
+
+    final Paint borderPaint = Paint()
+      ..color = sealColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = (rect.width * 0.065).clamp(1.2, 3.0);
+
+    if (seal.isRound) {
+      canvas.drawCircle(rect.center, rect.width * 0.46, borderPaint);
+    } else {
+      final RRect rrect = RRect.fromRectAndRadius(
+        rect.deflate(1.0),
+        Radius.circular(rect.width * 0.12),
+      );
+      canvas.drawRRect(rrect, borderPaint);
+    }
+
+    final String label = seal.text.isEmpty ? '信' : seal.text;
+    final List<String> chars = label.runes
+        .take(4)
+        .map((int r) => String.fromCharCode(r))
+        .toList();
+
+    final double fontSize = chars.length <= 1
+        ? rect.width * 0.54
+        : chars.length == 2
+            ? rect.width * 0.36
+            : rect.width * 0.32;
+
+    if (chars.length <= 1) {
+      _drawSealChar(canvas, chars.first, rect.center, fontSize, sealColor);
+    } else if (chars.length == 2) {
+      _drawSealChar(
+        canvas,
+        chars[0],
+        Offset(rect.center.dx, rect.top + rect.height * 0.32),
+        fontSize,
+        sealColor,
+      );
+      _drawSealChar(
+        canvas,
+        chars[1],
+        Offset(rect.center.dx, rect.top + rect.height * 0.68),
+        fontSize,
+        sealColor,
+      );
+    } else {
+      // Classic 2x2 traditional seal reading right-column top-down, then left-column.
+      final List<Offset> slots = <Offset>[
+        Offset(rect.left + rect.width * 0.68, rect.top + rect.height * 0.32),
+        Offset(rect.left + rect.width * 0.68, rect.top + rect.height * 0.68),
+        Offset(rect.left + rect.width * 0.32, rect.top + rect.height * 0.32),
+        Offset(rect.left + rect.width * 0.32, rect.top + rect.height * 0.68),
+      ];
+      for (int i = 0; i < chars.length && i < 4; i++) {
+        _drawSealChar(canvas, chars[i], slots[i], fontSize, sealColor);
       }
-      path.lineTo(mapped.last.dx, mapped.last.dy);
-      canvas.drawPath(path, paint);
     }
 
-    return mapped.isEmpty ? null : mapped.last;
+    canvas.restore();
+  }
+
+  static void _drawSealChar(
+    Canvas canvas,
+    String ch,
+    Offset center,
+    double fontSize,
+    Color color,
+  ) {
+    final TextPainter tp = TextPainter(
+      text: TextSpan(
+        text: ch,
+        style: TextStyle(
+          color: color,
+          fontSize: fontSize,
+          fontWeight: FontWeight.w700,
+          height: 1.0,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(
+      canvas,
+      Offset(center.dx - tp.width * 0.5, center.dy - tp.height * 0.5),
+    );
   }
 
   static Offset _mapPoint(StrokePoint pt, Rect rect) {
@@ -287,6 +525,8 @@ class LinedPaperPainter extends CustomPainter {
         oldDelegate.paperColor != paperColor ||
         oldDelegate.inkColor != inkColor ||
         oldDelegate.strokeWidth != strokeWidth ||
+        oldDelegate.seal != seal ||
+        oldDelegate.sealProgress != sealProgress ||
         oldDelegate.hiddenEntryId != hiddenEntryId ||
         oldDelegate.playbackUnitLimit != playbackUnitLimit ||
         oldDelegate.showCursor != showCursor ||

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:handwritten_letter/core/keys.dart';
 import 'package:handwritten_letter/core/theme/app_palette.dart';
@@ -8,7 +9,7 @@ import 'package:handwritten_letter/services/project_repository.dart';
 import 'package:handwritten_letter/widgets/lined_paper_painter.dart';
 import 'package:handwritten_letter/widgets/project_card.dart';
 
-/// Home screen: choose an existing letter project or create a new one.
+/// Home screen: choose an existing letter project, create a new one, or import JSON.
 /// Zero taglines, zero hint texts, zero secondary labels.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
@@ -62,6 +63,99 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     await _loadProjects();
+  }
+
+  Future<void> _openImportDialog() async {
+    final TextEditingController controller = TextEditingController();
+    final ClipboardData? clip = await Clipboard.getData(Clipboard.kTextPlain);
+    if (clip?.text != null && clip!.text!.trim().startsWith('{')) {
+      controller.text = clip.text!.trim();
+    }
+    if (!mounted) return;
+
+    final String? raw = await showDialog<String>(
+      context: context,
+      builder: (BuildContext context) {
+        return AlertDialog(
+          backgroundColor: AppPalette.surface,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: const BorderSide(color: AppPalette.border),
+          ),
+          title: const Text(
+            'JSON',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: AppPalette.iconPrimary,
+            ),
+          ),
+          content: SizedBox(
+            width: 300,
+            child: TextField(
+              controller: controller,
+              maxLines: 6,
+              style: const TextStyle(
+                fontSize: 12,
+                fontFamily: 'monospace',
+                color: AppPalette.iconPrimary,
+              ),
+              decoration: const InputDecoration(
+                filled: true,
+                fillColor: AppPalette.appBackground,
+                border: OutlineInputBorder(
+                  borderSide: BorderSide(color: AppPalette.border),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderSide: BorderSide(color: AppPalette.border),
+                ),
+              ),
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(null),
+              child: const Text(
+                '取消',
+                style: TextStyle(color: AppPalette.iconMuted),
+              ),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(controller.text.trim()),
+              child: const Text(
+                '导入',
+                style: TextStyle(
+                  color: AppPalette.iconPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+    controller.dispose();
+
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final LetterProject parsed = LetterProject.fromJsonString(raw);
+      final String freshId = DateTime.now().microsecondsSinceEpoch.toString();
+      final LetterProject imported = parsed.copyWith(
+        id: freshId,
+        updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      await widget.repository.save(imported);
+      await _loadProjects();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('JSON 格式无效'),
+          duration: Duration(milliseconds: 1200),
+        ),
+      );
+    }
   }
 
   Future<void> _deleteProject(LetterProject project) async {
@@ -140,6 +234,18 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         centerTitle: false,
+        actions: <Widget>[
+          IconButton(
+            key: AppKeys.homeImportButton,
+            onPressed: _openImportDialog,
+            icon: const Icon(
+              Icons.file_download_outlined,
+              color: AppPalette.iconPrimary,
+            ),
+            tooltip: '导入JSON',
+          ),
+          const SizedBox(width: 4),
+        ],
       ),
       body: SafeArea(
         top: false,
@@ -222,7 +328,7 @@ class _CreateLetterCard extends StatelessWidget {
                 child: Container(
                   width: 48,
                   height: 48,
-                  decoration: BoxDecoration(
+                  decoration: const BoxDecoration(
                     color: AppPalette.accent,
                     shape: BoxShape.circle,
                   ),

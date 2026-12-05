@@ -19,7 +19,7 @@ import UIKit
   }
 }
 
-/// Native iOS H.264 MP4 encoder backed by AVAssetWriter.
+/// Native iOS H.264 MP4 encoder backed by AVAssetWriter + optional WAV audio muxing.
 final class VideoEncoderPlugin {
   static let channelName = "com.handwrittenletter/video_encoder"
 
@@ -30,7 +30,9 @@ final class VideoEncoderPlugin {
   private var width: Int = 0
   private var height: Int = 0
   private var fps: Int32 = 30
-  private var outputURL: URL?
+  private var finalOutputURL: URL?
+  private var videoOutputURL: URL?
+  private var audioURL: URL?
 
   static func register(with messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(name: channelName, binaryMessenger: messenger)
@@ -51,8 +53,16 @@ final class VideoEncoderPlugin {
         result(FlutterError(code: "INVALID_ARGS", message: "Missing start arguments", details: nil))
         return
       }
+      let audioPath = args["audioPath"] as? String
       queue.async {
-        self.startEncoder(width: width, height: height, fps: Int32(fps), outputPath: outputPath, result: result)
+        self.startEncoder(
+          width: width,
+          height: height,
+          fps: Int32(fps),
+          outputPath: outputPath,
+          audioPath: audioPath,
+          result: result
+        )
       }
 
     case "appendFrame":
@@ -87,16 +97,25 @@ final class VideoEncoderPlugin {
     height: Int,
     fps: Int32,
     outputPath: String,
+    audioPath: String?,
     result: @escaping FlutterResult
   ) {
     cancelEncoder()
-    let url = URL(fileURLWithPath: outputPath)
-    if FileManager.default.fileExists(atPath: outputPath) {
-      try? FileManager.default.removeItem(at: url)
+    let finalURL = URL(fileURLWithPath: outputPath)
+    let hasAudio = audioPath != nil && FileManager.default.fileExists(atPath: audioPath!)
+    let targetVideoURL = hasAudio
+      ? URL(fileURLWithPath: outputPath + ".video.mp4")
+      : finalURL
+
+    if FileManager.default.fileExists(atPath: finalURL.path) {
+      try? FileManager.default.removeItem(at: finalURL)
+    }
+    if FileManager.default.fileExists(atPath: targetVideoURL.path) {
+      try? FileManager.default.removeItem(at: targetVideoURL)
     }
 
     do {
-      let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+      let writer = try AVAssetWriter(outputURL: targetVideoURL, fileType: .mp4)
       let settings: [String: Any] = [
         AVVideoCodecKey: AVVideoCodecType.h264,
         AVVideoWidthKey: width,
@@ -144,7 +163,9 @@ final class VideoEncoderPlugin {
       self.width = width
       self.height = height
       self.fps = fps
-      self.outputURL = url
+      self.finalOutputURL = finalURL
+      self.videoOutputURL = targetVideoURL
+      self.audioURL = hasAudio ? URL(fileURLWithPath: audioPath!) : nil
 
       DispatchQueue.main.async { result(nil) }
     } catch {
@@ -208,10 +229,10 @@ final class VideoEncoderPlugin {
           for x in 0..<width {
             let s = srcRow + x * 4
             let d = dstRow + x * 4
-            dst[d] = src[s + 2]     // B
-            dst[d + 1] = src[s + 1] // G
-            dst[d + 2] = src[s]     // R
-            dst[d + 3] = src[s + 3] // A
+            dst[d] = src[s + 2]
+            dst[d + 1] = src[s + 1]
+            dst[d + 2] = src[s]
+            dst[d + 3] = src[s + 3]
           }
         }
       }
@@ -232,36 +253,124 @@ final class VideoEncoderPlugin {
   }
 
   private func finishEncoder(result: @escaping FlutterResult) {
-    guard let writer = writer, let input = writerInput, let url = outputURL else {
+    guard let writer = writer,
+          let input = writerInput,
+          let finalURL = finalOutputURL,
+          let videoURL = videoOutputURL else {
       DispatchQueue.main.async {
         result(FlutterError(code: "NOT_STARTED", message: "Encoder not started", details: nil))
       }
       return
     }
 
+    let pendingAudioURL = audioURL
     input.markAsFinished()
     writer.finishWriting {
-      let path = url.path
       let err = writer.error
       self.writer = nil
       self.writerInput = nil
       self.adaptor = nil
-      self.outputURL = nil
-      DispatchQueue.main.async {
-        if let err = err {
+      self.finalOutputURL = nil
+      self.videoOutputURL = nil
+      self.audioURL = nil
+
+      if let err = err {
+        DispatchQueue.main.async {
           result(FlutterError(code: "FINISH_FAILED", message: err.localizedDescription, details: nil))
-        } else {
-          result(path)
         }
+        return
+      }
+
+      if let audioURL = pendingAudioURL, videoURL != finalURL {
+        self.muxAudioAndVideo(
+          videoURL: videoURL,
+          audioURL: audioURL,
+          outputURL: finalURL,
+          result: result
+        )
+      } else {
+        DispatchQueue.main.async { result(finalURL.path) }
       }
     }
   }
 
+  private func muxAudioAndVideo(
+    videoURL: URL,
+    audioURL: URL,
+    outputURL: URL,
+    result: @escaping FlutterResult
+  ) {
+    let composition = AVMutableComposition()
+    let videoAsset = AVURLAsset(url: videoURL)
+    let audioAsset = AVURLAsset(url: audioURL)
+
+    guard let srcVideoTrack = videoAsset.tracks(withMediaType: .video).first,
+          let dstVideoTrack = composition.addMutableTrack(
+            withMediaType: .video,
+            preferredTrackID: kCMPersistentTrackID_Invalid
+          ) else {
+      fallbackToVideoOnly(videoURL: videoURL, outputURL: outputURL, result: result)
+      return
+    }
+
+    let videoRange = CMTimeRange(start: .zero, duration: videoAsset.duration)
+    do {
+      try dstVideoTrack.insertTimeRange(videoRange, of: srcVideoTrack, at: .zero)
+      if let srcAudioTrack = audioAsset.tracks(withMediaType: .audio).first,
+         let dstAudioTrack = composition.addMutableTrack(
+           withMediaType: .audio,
+           preferredTrackID: kCMPersistentTrackID_Invalid
+         ) {
+        let audioDur = CMTimeMinimum(audioAsset.duration, videoAsset.duration)
+        let audioRange = CMTimeRange(start: .zero, duration: audioDur)
+        try dstAudioTrack.insertTimeRange(audioRange, of: srcAudioTrack, at: .zero)
+      }
+    } catch {
+      fallbackToVideoOnly(videoURL: videoURL, outputURL: outputURL, result: result)
+      return
+    }
+
+    guard let exportSession = AVAssetExportSession(
+      asset: composition,
+      presetName: AVAssetExportPresetHighestQuality
+    ) else {
+      fallbackToVideoOnly(videoURL: videoURL, outputURL: outputURL, result: result)
+      return
+    }
+
+    exportSession.outputURL = outputURL
+    exportSession.outputFileType = .mp4
+    exportSession.shouldOptimizeForNetworkUse = true
+    exportSession.exportAsynchronously {
+      if exportSession.status == .completed {
+        try? FileManager.default.removeItem(at: videoURL)
+        DispatchQueue.main.async { result(outputURL.path) }
+      } else {
+        self.fallbackToVideoOnly(videoURL: videoURL, outputURL: outputURL, result: result)
+      }
+    }
+  }
+
+  private func fallbackToVideoOnly(
+    videoURL: URL,
+    outputURL: URL,
+    result: @escaping FlutterResult
+  ) {
+    try? FileManager.default.removeItem(at: outputURL)
+    try? FileManager.default.moveItem(at: videoURL, to: outputURL)
+    DispatchQueue.main.async { result(outputURL.path) }
+  }
+
   private func cancelEncoder() {
     writer?.cancelWriting()
+    if let vUrl = videoOutputURL, vUrl != finalOutputURL {
+      try? FileManager.default.removeItem(at: vUrl)
+    }
     writer = nil
     writerInput = nil
     adaptor = nil
-    outputURL = nil
+    finalOutputURL = nil
+    videoOutputURL = nil
+    audioURL = nil
   }
 }

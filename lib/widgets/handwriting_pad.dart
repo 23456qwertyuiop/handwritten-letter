@@ -39,8 +39,8 @@ class HandwritingPadController extends ChangeNotifier {
   void clear() => _clearHandler?.call();
 }
 
-/// Lower-half single-character handwriting area.
-/// Zero hint text: self-evident square calligraphy guide + auto-commit bar.
+/// Lower-half single-character handwriting area with velocity-sensitive
+/// calligraphy stroke widths. Zero hint text.
 class HandwritingPad extends StatefulWidget {
   const HandwritingPad({
     super.key,
@@ -70,6 +70,7 @@ class _HandwritingPadState extends State<HandwritingPad>
   List<StrokePoint>? _activeStroke;
   int? _activePointerId;
   int _glyphStartMs = 0;
+  double _filteredWidth = 1.0;
 
   late final AnimationController _countdownController;
   Timer? _commitTimer;
@@ -168,11 +169,13 @@ class _HandwritingPadState extends State<HandwritingPad>
     if (_strokes.isEmpty) {
       _glyphStartMs = now;
     }
+    _filteredWidth = 1.15; // Slight ink press at stroke entry.
     final List<StrokePoint> newStroke = <StrokePoint>[
       StrokePoint(
         x: event.localPosition.dx,
         y: event.localPosition.dy,
         tMs: math.max(0, now - _glyphStartMs),
+        w: _filteredWidth,
       ),
     ];
     setState(() {
@@ -188,15 +191,25 @@ class _HandwritingPadState extends State<HandwritingPad>
     final StrokePoint prev = _activeStroke!.last;
     final double dx = event.localPosition.dx - prev.x;
     final double dy = event.localPosition.dy - prev.y;
-    if (dx * dx + dy * dy < 2.25) return; // Filter sub-1.5px jitter.
+    final double distSq = dx * dx + dy * dy;
+    if (distSq < 2.25) return; // Filter sub-1.5px jitter.
 
     final int now = DateTime.now().millisecondsSinceEpoch;
+    final int relT = math.max(prev.tMs + 1, now - _glyphStartMs);
+    final double dtMs = math.max(4.0, (relT - prev.tMs).toDouble());
+    final double velocity = math.sqrt(distSq) / dtMs; // px per ms
+
+    // Calligraphic velocity curve: slow strokes = thicker (1.35), fast flicks = thinner (0.48).
+    final double targetW = (1.35 - velocity * 0.42).clamp(0.48, 1.35);
+    _filteredWidth = _filteredWidth * 0.65 + targetW * 0.35;
+
     setState(() {
       _activeStroke!.add(
         StrokePoint(
           x: event.localPosition.dx,
           y: event.localPosition.dy,
-          tMs: math.max(0, now - _glyphStartMs),
+          tMs: relT,
+          w: _filteredWidth,
         ),
       );
     });
@@ -204,6 +217,16 @@ class _HandwritingPadState extends State<HandwritingPad>
 
   void _onPointerUp(PointerEvent event) {
     if (_activePointerId != event.pointer) return;
+    // Slight taper on stroke lift for natural pen exit.
+    if (_activeStroke != null && _activeStroke!.length > 2) {
+      final StrokePoint last = _activeStroke!.last;
+      _activeStroke![_activeStroke!.length - 1] = StrokePoint(
+        x: last.x,
+        y: last.y,
+        tMs: last.tMs,
+        w: (last.w * 0.72).clamp(0.42, 1.2),
+      );
+    }
     _activePointerId = null;
     _activeStroke = null;
     _scheduleAutoCommit();
@@ -279,14 +302,12 @@ class _HandwritingPadPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Flat background matching paper tone slightly muted.
     final bool isDark = paperColor.computeLuminance() < 0.25;
     final Color padBg = isDark
         ? Color.lerp(paperColor, const Color(0xFF000000), 0.14)!
         : Color.lerp(paperColor, const Color(0xFF3E382F), 0.04)!;
     canvas.drawRect(Offset.zero & size, Paint()..color = padBg);
 
-    // Square calligraphy guide box (solid flat fill matching paper + crisp frame).
     canvas.drawRect(guideBox, Paint()..color = paperColor);
     canvas.drawRect(
       guideBox,
@@ -296,7 +317,6 @@ class _HandwritingPadPainter extends CustomPainter {
         ..strokeWidth = 1.2,
     );
 
-    // Subtle dashed center crosshair inside the square box.
     final Paint crossPaint = Paint()
       ..color = guideColor.withValues(alpha: 0.6)
       ..strokeWidth = 1.0;
@@ -313,7 +333,6 @@ class _HandwritingPadPainter extends CustomPainter {
       crossPaint,
     );
 
-    // Flat auto-commit progress bar on the top edge of the guide box.
     if (countdownProgress > 0.01) {
       final Paint barPaint = Paint()
         ..color = inkColor
@@ -329,10 +348,8 @@ class _HandwritingPadPainter extends CustomPainter {
       );
     }
 
-    // Active handwritten strokes.
-    final Paint inkPaint = Paint()
+    final Paint segPaint = Paint()
       ..color = inkColor
-      ..strokeWidth = strokeWidth
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
       ..style = PaintingStyle.stroke
@@ -343,24 +360,29 @@ class _HandwritingPadPainter extends CustomPainter {
       if (pts.length == 1) {
         canvas.drawCircle(
           Offset(pts.first.x, pts.first.y),
-          strokeWidth * 0.5,
+          strokeWidth * pts.first.w * 0.5,
           Paint()..color = inkColor,
         );
         continue;
       }
-      final Path path = Path()..moveTo(pts.first.x, pts.first.y);
-      for (int i = 1; i < pts.length - 1; i++) {
-        final StrokePoint curr = pts[i];
-        final StrokePoint next = pts[i + 1];
-        path.quadraticBezierTo(
-          curr.x,
-          curr.y,
-          (curr.x + next.x) * 0.5,
-          (curr.y + next.y) * 0.5,
-        );
+      Offset prevMid = Offset(pts.first.x, pts.first.y);
+      for (int i = 0; i < pts.length - 1; i++) {
+        final StrokePoint a = pts[i];
+        final StrokePoint b = pts[i + 1];
+        final Offset pA = Offset(a.x, a.y);
+        final Offset pB = Offset(b.x, b.y);
+        final Offset nextMid = i == pts.length - 2
+            ? pB
+            : Offset((pA.dx + pB.dx) * 0.5, (pA.dy + pB.dy) * 0.5);
+
+        segPaint.strokeWidth =
+            (strokeWidth * ((a.w + b.w) * 0.5)).clamp(1.2, 22.0);
+        final Path path = Path()
+          ..moveTo(prevMid.dx, prevMid.dy)
+          ..quadraticBezierTo(pA.dx, pA.dy, nextMid.dx, nextMid.dy);
+        canvas.drawPath(path, segPaint);
+        prevMid = nextMid;
       }
-      path.lineTo(pts.last.x, pts.last.y);
-      canvas.drawPath(path, inkPaint);
     }
   }
 

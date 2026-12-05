@@ -5,7 +5,7 @@ import 'package:handwritten_letter/engine/paper_layout_engine.dart';
 import 'package:handwritten_letter/models/letter_project.dart';
 import 'package:handwritten_letter/widgets/lined_paper_painter.dart';
 
-/// Miniature lined-paper thumbnail card for the project grid.
+/// Miniature stationery thumbnail card for the project grid.
 /// Zero secondary labels, zero counts, zero dates.
 class ProjectCard extends StatelessWidget {
   const ProjectCard({
@@ -45,6 +45,8 @@ class ProjectCard extends StatelessWidget {
                     builder: (BuildContext context, BoxConstraints box) {
                       final PaperMetrics metrics = PaperMetrics.forWidth(
                         box.maxWidth,
+                        style: project.paperStyle,
+                        lineSpacingScale: project.lineSpacingScale,
                         minLines: 7,
                       );
                       final PaperLayoutResult layout = PaperLayoutEngine.layout(
@@ -59,6 +61,7 @@ class ProjectCard extends StatelessWidget {
                             inkColor: inkColor,
                             strokeWidth: (project.strokeWidth * 0.55)
                                 .clamp(1.0, 2.2),
+                            seal: project.seal,
                           ),
                         ),
                       );
